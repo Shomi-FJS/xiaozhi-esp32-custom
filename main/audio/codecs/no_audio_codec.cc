@@ -7,6 +7,12 @@
 
 #define TAG "NoAudioCodec"
 
+// 弱符号：默认空实现；由板级 vu_led.cc 提供强实现时自动覆盖
+extern "C" __attribute__((weak)) void VuLedFeedAudio(const int16_t* data, int samples) {
+    (void)data;
+    (void)samples;
+}
+
 NoAudioCodec::~NoAudioCodec() {
     if (rx_handle_ != nullptr) {
         ESP_ERROR_CHECK(i2s_channel_disable(rx_handle_));
@@ -252,6 +258,17 @@ int NoAudioCodec::Read(int16_t* dest, int samples) {
         int32_t value = bit32_buffer[i] >> 12;
         dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : (int16_t)value;
     }
+    // 软件增益：Q8 定点（×256），支持 1.12 这类小数倍，避免整数截断丢精度
+    if (input_gain_ > 0) {
+        const int32_t gain_q8 = (int32_t)(input_gain_ * 256.0f + 0.5f);
+        for (int i = 0; i < samples; i++) {
+            int32_t amplified = (dest[i] * gain_q8) >> 8;
+            dest[i] = (amplified > INT16_MAX) ? INT16_MAX
+                                              : (amplified < -INT16_MAX) ? -INT16_MAX : (int16_t)amplified;
+        }
+    }
+    // 送给灯带的拾音电平驱动
+    VuLedFeedAudio(dest, samples);
     return samples;
 }
 
@@ -262,6 +279,11 @@ void NoAudioCodec::EnableInput(bool enable) {
     }
     if (enable) {
         ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
+        // 丢弃重新启用瞬间缓冲区里的陈旧/错位数据：
+        // 否则残留数据会被当作新音频，导致 VU 灯带周期性"全闪一下"
+        static int32_t drain_buf[256];
+        size_t discarded = 0;
+        i2s_channel_read(rx_handle_, drain_buf, sizeof(drain_buf), &discarded, 0);
     } else {
         ESP_ERROR_CHECK(i2s_channel_disable(rx_handle_));
     }
@@ -369,18 +391,33 @@ int NoAudioCodecSimplexPdm::Read(int16_t* dest, int samples) {
     size_t bytes_read;
 
     // PDM 解调后的数据位宽为 16 位，直接读取到目标缓冲区
-    if (i2s_channel_read(rx_handle_, dest, samples * sizeof(int16_t), &bytes_read, portMAX_DELAY) != ESP_OK) {
+    // 必须带超时：portMAX_DELAY 会在无数据时永久阻塞，导致整个音频输入链路卡死
+    constexpr uint32_t kReadTimeoutMs = 200;
+    if (i2s_channel_read(rx_handle_, dest, samples * sizeof(int16_t), &bytes_read, kReadTimeoutMs) != ESP_OK) {
         ESP_LOGE(TAG, "Read Failed!");
         return 0;
     }
 
     samples = bytes_read / sizeof(int16_t);
     if (input_gain_ > 0) {
-        int gain_factor = (int)input_gain_;
+        const int32_t gain_q8 = (int32_t)(input_gain_ * 256.0f + 0.5f);
         for (int i = 0; i < samples; i++) {
-            int32_t amplified = dest[i] * gain_factor;
+            int32_t amplified = (dest[i] * gain_q8) >> 8;
             dest[i] = (amplified > INT16_MAX) ? INT16_MAX : (amplified < -INT16_MAX) ? -INT16_MAX : (int16_t)amplified;
         }
     }
+    // 诊断埋点：约每 100 次读取打印一次峰值电平
+    static int dbg_read_count = 0;
+    if (++dbg_read_count >= 100) {
+        dbg_read_count = 0;
+        int peak = 0;
+        for (int i = 0; i < samples; i++) {
+            int v = dest[i] < 0 ? -dest[i] : dest[i];
+            if (v > peak) peak = v;
+        }
+        ESP_LOGI(TAG, "PDM mic: peak=%d samples=%d gain=%.1f", peak, samples, input_gain_);
+    }
+    // 送给灯带的拾音电平驱动（PDM 路径同样需要）
+    VuLedFeedAudio(dest, samples);
     return samples;
 }

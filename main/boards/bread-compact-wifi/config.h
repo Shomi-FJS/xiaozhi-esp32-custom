@@ -9,11 +9,24 @@
 // 如果使用 Duplex I2S 模式，请注释下面一行
 #define AUDIO_I2S_METHOD_SIMPLEX
 
+// ===== 麦克风类型选择 =====
+// 启用：使用 NS4168 功放板自带的 PDM 麦克风（只需 CLK + DATA 两根线）
+// 注释：改用外接 I2S 麦克风（INMP441，需 WS + SCK + DIN 三根线）
+// #define AUDIO_I2S_MIC_USE_PDM
+
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
 
+// ---- 外接 I2S 麦克风引脚（INMP441，未启用 PDM 时生效）----
 #define AUDIO_I2S_MIC_GPIO_WS   GPIO_NUM_4
 #define AUDIO_I2S_MIC_GPIO_SCK  GPIO_NUM_5
 #define AUDIO_I2S_MIC_GPIO_DIN  GPIO_NUM_6
+
+// ---- 板载 PDM 麦克风引脚（复用 SCK/DIN 的位置，省掉 WS）----
+// 接线：板载麦 MIC CLK -> GPIO5，MIC DATA -> GPIO6
+#define AUDIO_PDM_MIC_GPIO_CLK  AUDIO_I2S_MIC_GPIO_SCK
+#define AUDIO_PDM_MIC_GPIO_DATA AUDIO_I2S_MIC_GPIO_DIN
+
+// ---- 功放 I2S 引脚 ----
 #define AUDIO_I2S_SPK_GPIO_DOUT GPIO_NUM_7
 #define AUDIO_I2S_SPK_GPIO_BCLK GPIO_NUM_15
 #define AUDIO_I2S_SPK_GPIO_LRCK GPIO_NUM_16

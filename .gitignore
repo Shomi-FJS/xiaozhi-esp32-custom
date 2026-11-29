@@ -18,3 +18,8 @@ main/mmap_generate_emoji.h
 *.bin
 mmap_generate_*.h
 .clangd
+
+# 本地临时目录与日志（不上传）
+.backup_pdm_switch/
+build_failed_*/
+*.log

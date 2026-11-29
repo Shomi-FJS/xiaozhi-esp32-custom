@@ -46,10 +46,53 @@ Application::Application() : notify_player_(audio_service_) {
                                                 .name = "clock_timer",
                                                 .skip_unhandled_events = true};
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    // "思考中"循环提示音定时器：用户说完话到 TTS 开始之间的空窗期，
+    // 循环播放 1 秒无缝提示音，直到收到 tts start 或状态变化
+    esp_timer_create_args_t thinking_timer_args = {
+        .callback =
+            [](void* arg) {
+                Application* app = (Application*)arg;
+                DeviceState st = app->GetDeviceState();
+                // 黑名单：只在"连接中/通知/测试/配网/启动"这些异常状态才静音。
+                // idle / listening / speaking 都允许播放，这样自动模式思考、搜索过渡语期间都能响
+                bool blocked = (st == kDeviceStateConnecting || st == kDeviceStateNotifying ||
+                                st == kDeviceStateAudioTesting || st == kDeviceStateWifiConfiguring ||
+                                st == kDeviceStateStarting || st == kDeviceStateUnknown);
+                if (app->thinking_play_count_ == 0 || app->thinking_play_count_ % 5 == 0) {
+                    ESP_LOGI(TAG, "ThinkingSound tick: state=%d count=%d blocked=%d",
+                             (int)st, app->thinking_play_count_, (int)blocked);
+                }
+                if (blocked) {
+                    return;
+                }
+                // 上限 10 次（每次 2.08 秒 ≈ 21 秒），防止服务器无响应时无限响
+                if (app->thinking_play_count_ >= 10) {
+                    return;
+                }
+                ESP_LOGI(TAG, "ThinkingSound: play #%d", app->thinking_play_count_ + 1);
+                // PlaySound 会做 Ogg 解包并操作解码队列，必须在主任务上下文执行，
+                // 直接放在 esp_timer 回调里会导致无声或异常
+                app->Schedule([app]() {
+                    app->audio_service_.PlaySound(Lang::Sounds::OGG_THINKING);
+                });
+                app->thinking_play_count_++;
+                // thinking.ogg 为 1.54 秒（magic-scifi-heal-01 裁掉尾部 0.5s），留 80ms 防首尾叠加
+                esp_timer_start_once(app->thinking_timer_handle_, 1620 * 1000);
+            },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "think_snd",
+        .skip_unhandled_events = true};
+    esp_timer_create(&thinking_timer_args, &thinking_timer_handle_);
 }
 
 Application::~Application() {
     notify_player_.Stop();
+    if (thinking_timer_handle_ != nullptr) {
+        esp_timer_stop(thinking_timer_handle_);
+        esp_timer_delete(thinking_timer_handle_);
+    }
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
@@ -262,6 +305,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
+            int sent_now = 0;
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
@@ -271,6 +315,17 @@ void Application::Run() {
                     while (audio_service_.PopPacketFromSendQueue())
                         ;
                     break;
+                }
+                sent_now++;
+            }
+            // 诊断埋点：统计上行音频包数量，约每 50 包打印一次
+            static uint32_t total_audio_packets = 0;
+            static uint32_t last_logged_packets = 0;
+            if (sent_now > 0) {
+                total_audio_packets += sent_now;
+                if (total_audio_packets - last_logged_packets >= 50) {
+                    last_logged_packets = total_audio_packets;
+                    ESP_LOGI(TAG, "Audio uplink packets total=%u", (unsigned)total_audio_packets);
                 }
             }
         }
@@ -661,11 +716,20 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
+                // 同步置位：消息一到达就生效，不等 Schedule 任务执行，
+                // 否则 stt 与 tts start 先后顺序不同会导致思考音时有时无
+                tts_received_ = true;
                 Schedule([this]() {
                     aborted_ = false;
+                    // 搜索中（thinking_force_）不打断提示音，让过渡语与提示音并存；
+                    // 普通对话则立即停止，避免干扰
+                    if (!thinking_force_) {
+                        StopThinkingSound();
+                    }
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
+                tts_received_ = false;  // 本轮回答结束，下一轮 stt 可再次触发
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
@@ -700,8 +764,16 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
+                    // 收到 ASR 识别结果 = 用户已说完，LLM 即将开始思考。
+                    // 两个条件同时满足才触发：
+                    // 1) 不是工具调用回显（服务器会把 "% web_search" 也用 stt 下发）
+                    // 2) 本轮尚未收到 tts start（TTS 已在播时触发就无人停止，会一直响）
+                    bool is_tool_echo = !message.empty() && message[0] == '%';
+                    if (!is_tool_echo && !tts_received_) {
+                        StartThinkingSound(true, false);  // 立即响，TTS 到即停
+                    }
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -711,6 +783,19 @@ void Application::InitializeProtocol() {
             if (cJSON_IsString(emotion)) {
                 Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
+                });
+            }
+        } else if (strcmp(type->valuestring, "thinking") == 0) {
+            // 服务器端 web_search 插件主动下发的"搜索中"信号
+            auto state = cJSON_GetObjectItem(root, "state");
+            if (cJSON_IsString(state)) {
+                bool start = strcmp(state->valuestring, "start") == 0;
+                Schedule([this, start]() {
+                    if (start) {
+                        StartThinkingSound(true, true);  // 服务器明确通知搜索中：立即响，且 TTS 过渡语期间继续
+                    } else {
+                        StopThinkingSound();
+                    }
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
@@ -853,7 +938,12 @@ void Application::HandleToggleChatEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-        protocol_->CloseAudioChannel();
+        // 手动结束聆听：发送 listen stop 让服务器立即处理已上传音频并返回识别结果
+        // （原来直接 CloseAudioChannel 会丢弃这次对话，服务器不会返回 ASR）
+        protocol_->SendStopListening();
+        // 此处不启动思考提示音：BOOT 结束后服务器不一定返回 TTS，
+        // 没有 tts start 来停止就会一直重复播放。改由 stt（真实识别结果）触发。
+        SetDeviceState(kDeviceStateIdle);
     }
 }
 
@@ -928,6 +1018,7 @@ void Application::HandleStopListeningEvent() {
         if (protocol_) {
             protocol_->SendStopListening();
         }
+        // 同上：不由此处触发思考提示音，统一由 stt 触发
         SetDeviceState(kDeviceStateIdle);
     }
 }
@@ -936,6 +1027,9 @@ void Application::HandleWakeWordDetectedEvent() {
     if (!protocol_) {
         return;
     }
+    // 用户重新唤醒，说明要开始新对话，立即停止"思考中"提示音兜底
+    StopThinkingSound();
+    tts_received_ = false;  // 新一轮对话，允许 stt 再次触发思考提示音
 
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
@@ -1178,8 +1272,11 @@ void Application::StartListeningAudio() {
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
     if (GetDeviceState() != kDeviceStateListening) {
+        ESP_LOGW(TAG, "StartListeningAudio skipped, state=%d", (int)GetDeviceState());
         return;
     }
+
+    ESP_LOGI(TAG, "StartListeningAudio: send start, mode=%d", (int)listening_mode_);
 
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
@@ -1187,11 +1284,33 @@ void Application::StartListeningAudio() {
 
     ConfigureWakeWordForListening();
 
-    // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
-    if (play_popup_on_listening_) {
-        play_popup_on_listening_ = false;
-        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    // 每次进入聆听状态都播放提示音（水滴提示），明确告知用户"我已在听"
+    // 原来只在特定场景播放，用户反馈听不到任何反馈，故改为无条件播放
+    play_popup_on_listening_ = false;
+    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+}
+
+void Application::StartThinkingSound(bool immediate, bool force) {
+    if (thinking_timer_handle_ == nullptr) {
+        ESP_LOGW(TAG, "ThinkingSound: timer handle is null!");
+        return;
     }
+    esp_timer_stop(thinking_timer_handle_);
+    thinking_play_count_ = 0;
+    thinking_force_ = force;  // 仅服务器通知搜索中时为 true，允许 TTS 过渡语期间继续响
+    esp_err_t err = esp_timer_start_once(thinking_timer_handle_, (immediate ? 50 : 900) * 1000);
+    ESP_LOGI(TAG, "ThinkingSound: armed(immediate=%d, force=%d), err=%d", (int)immediate, (int)force, (int)err);
+}
+
+void Application::StopThinkingSound() {
+    if (thinking_timer_handle_ != nullptr) {
+        esp_timer_stop(thinking_timer_handle_);
+    }
+    if (thinking_play_count_ > 0) {
+        ESP_LOGI(TAG, "ThinkingSound: stopped after %d plays", thinking_play_count_);
+    }
+    thinking_play_count_ = 0;
+    thinking_force_ = false;
 }
 
 void Application::ConfigureWakeWordForListening() {

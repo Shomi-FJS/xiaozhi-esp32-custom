@@ -157,6 +157,17 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+    // "思考中"循环提示音（大模型推理空窗期）
+    esp_timer_handle_t thinking_timer_handle_ = nullptr;
+    int thinking_play_count_ = 0;
+    bool thinking_force_ = false;  // true=服务器明确通知搜索中，允许在 speaking 状态播放
+    // 收到 tts start 消息时同步置位（消息到达即置位，而非任务执行时），
+    // 用于消除 stt 与 tts start 先后到达的竞态
+    bool tts_received_ = false;
+    // immediate: 立即播放（不等 900ms）
+    // force: TTS 播报期间也继续响（仅用于服务器通知的"联网搜索中"）
+    void StartThinkingSound(bool immediate = false, bool force = false);
+    void StopThinkingSound();
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

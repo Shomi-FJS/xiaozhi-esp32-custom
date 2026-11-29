@@ -6,7 +6,7 @@
 #include "button.h"
 #include "config.h"
 #include "mcp_server.h"
-#include "lamp_controller.h"
+#include "vu_led.h"
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 
@@ -149,7 +149,8 @@ private:
 
     // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
-        static LampController lamp(LAMP_GPIO);
+        // GPIO18 上的 30 颗 WS2812B 作为麦克风电平灯
+        VuLed::GetInstance().Init();
     }
 
 public:
@@ -171,8 +172,24 @@ public:
 
     virtual AudioCodec* GetAudioCodec() override {
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
+#ifdef AUDIO_I2S_MIC_USE_PDM
+        // 板载 PDM 麦克风（NS4168 功放板自带）：只用 CLK + DATA 两根线
+        static NoAudioCodecSimplexPdm audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
+            AUDIO_PDM_MIC_GPIO_CLK, AUDIO_PDM_MIC_GPIO_DATA);
+        // 板载 PDM 麦灵敏度偏低，做一次软件增益，仅初始化一次
+        // 当前 1.12f = +1dB（相对原始电平）。注意 I2S/PDM 两条路径均使用 Q8 定点增益，
+        // 支持小数倍；曾因 (int) 截断导致 3.0 以下的调整全部失效
+        static const bool pdm_gain_ready = []() {
+            audio_codec.SetInputGain(1.12f);
+            return true;
+        }();
+        (void)pdm_gain_ready;
+#else
+        // 外接 I2S 麦克风（INMP441）：WS + SCK + DIN 三根线
         static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
+#endif
 #else
         static NoAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
